@@ -17,14 +17,17 @@ This fork keeps Pi's native system prompt instead of replacing it, so skills, `A
 `SYSTEM.md` / `--system-prompt` / `--append-system-prompt`, Pi documentation, and other active tools
 (`codemode`, web/MCP extensions) keep working. The oppi guidance is appended as an addendum. In interactive
 sessions it allows asking the user when a blocking ambiguity remains; in non-interactive runs it keeps the
-unattended wording. The four tool overrides and all output/argument improvements are unchanged.
+unattended wording. Bash timeouts are mode-aware: no default timeout in interactive runs, 300s default in
+non-interactive runs, with `OPPI_BASH_TIMEOUT` overriding both (`0` / `off` disables). Bash also declares the
+same `outputSchema` as Pi's built-in bash, so `codemode` calls receive structured values instead of text. The
+four tool overrides and all output/argument improvements are unchanged.
 
 ## What changes, and why
 
 | finding (leaderboard trajectories) | Pi 1.2.0 | oppi |
 |---|---|---|
 | Harnesses that kill background processes fail service tasks: openclaw passes 0–6% vs 45–87% for other harnesses; deepseek-harness `nohup` 2/49 vs `setsid` 19/20 | On timeout, kills the whole process group, background jobs included. A server started with `&` and no redirect dies of SIGPIPE once the call returns (tests: `bg_server_no_redirect`, `timeout_keeps_bg`) | Output goes to a file, not a pipe. On timeout, SIGINT goes to the group, which background jobs ignore, then only what is left of the foreground gets SIGKILL. Servers survive in both tests |
-| Commands with no time limit eat the budget: one pi `tesseract` call used 1,641 of 1,800 s | No default timeout | 300 s default (`OPPI_BASH_TIMEOUT`), stated in the tool description and the prompt. On timeout the result says what happened and how to get more time or use the background |
+| Commands with no time limit eat the budget: one pi `tesseract` call used 1,641 of 1,800 s | No default timeout | 300 s default in non-interactive runs, no default timeout in interactive runs (`OPPI_BASH_TIMEOUT` overrides; `0`/`off` disables), stated in the tool description and the result. On timeout the result says what happened and how to get more time or use the background |
 | Truncation side matters: last error in the tail in 66% of long outputs, first error in the head in 33% | Keeps only the last 2,000 lines / 50 KB | Keeps 1/3 head and 2/3 tail of 12,000 chars, cut on line boundaries. The marker gives counts, the saved full-output path, and `grep -n` / `sed -n` hints |
 | Progress bars waste tokens | Every `\r` frame is kept | Each line keeps only the text after its last `\r` |
 | Images without filenames make the model guess which image is which | `Read image file [image/png]` | `Image /app/chart.png [image/png]` |
@@ -61,7 +64,8 @@ This fork no longer replaces Pi's system prompt, but it still overrides the four
 installed. Use `-e` or `--local` to try it first; a global install affects every Pi session. Pi's own packages
 are `peerDependencies` (`"*"`): Pi provides them to extensions.
 
-Settings (environment): `OPPI_BASH_TIMEOUT` (seconds, default 300), `OPPI_MAX_OUTPUT_CHARS` (default 12000),
+Settings (environment): `OPPI_BASH_TIMEOUT` (seconds; `0`/`off` disables; when unset: 300s in
+non-interactive runs, no timeout in interactive runs), `OPPI_MAX_OUTPUT_CHARS` (default 12000),
 `OPPI_OUTPUT_DIR` (default `/tmp/oppi-output`).
 
 ### Harbor

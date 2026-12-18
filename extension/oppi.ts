@@ -6,22 +6,27 @@
  * section to Pi's native system prompt (keeping the prompt, skills, context files, custom prompts,
  * and other active tools intact):
  *
- *   bash   default timeout, stated in the tool description and in the result; on timeout only the
- *          foreground command is stopped, background jobs (`cmd &`, nohup, setsid, daemons) keep
- *          running; output goes to a file, so a chatty background job can neither block the call nor
- *          die of SIGPIPE; long output keeps 1/3 head + 2/3 tail, cut on line boundaries, with the
- *          full output saved and a `sed -n` hint; carriage-return progress bars are collapsed.
+ *   bash   timeout in non-interactive runs (300s default; none by default in interactive runs;
+ *          OPPI_BASH_TIMEOUT overrides, 0/off disables), stated in the tool description and result;
+ *          on timeout only the foreground command is stopped, background jobs (`cmd &`, nohup,
+ *          setsid, daemons) keep running; output goes to a file, so a chatty background job can
+ *          neither block the call nor die of SIGPIPE; long output keeps 1/3 head + 2/3 tail, cut on
+ *          line boundaries, with the full output saved and a `sed -n` hint; carriage-return
+ *          progress bars are collapsed; codemode receives the same structured output as Pi's
+ *          built-in bash.
  *   read   Pi's read, but an image result names its file.
  *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success").
  *   write  Pi's write, but the result says what was written.
  *   all    common argument aliases (file_path, cmd, old_string, ...) are accepted; anything else
  *          fails with Pi's validation error, which names the expected parameter.
  *
- * Settings (environment): OPPI_BASH_TIMEOUT (seconds, default 300), OPPI_MAX_OUTPUT_CHARS (default
- * 12000), OPPI_OUTPUT_DIR (default /tmp/oppi-output).
+ * Settings (environment): OPPI_BASH_TIMEOUT (seconds; override for both modes, 0/off disables;
+ * unset means 300s in non-interactive runs and no timeout in interactive runs), OPPI_MAX_OUTPUT_CHARS
+ * (default 12000), OPPI_OUTPUT_DIR (default /tmp/oppi-output).
  */
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import {
 	createEditToolDefinition,
@@ -35,7 +40,31 @@ const num = (name: string, fallback: number) => {
 	const value = Number(process.env[name]);
 	return Number.isFinite(value) && value > 0 ? value : fallback;
 };
-const DEFAULT_TIMEOUT_S = num("OPPI_BASH_TIMEOUT", 300);
+const parseTimeoutEnv = (): number | undefined => {
+	const raw = process.env.OPPI_BASH_TIMEOUT?.trim().toLowerCase();
+	if (!raw) return undefined;
+	if (raw === "0" || raw === "off" || raw === "false") return 0;
+	const value = Number(raw);
+	return Number.isFinite(value) && value > 0 ? value : undefined;
+};
+const CONFIGURED_TIMEOUT_S = parseTimeoutEnv();
+const HEADLESS_DEFAULT_TIMEOUT_S = 300;
+const defaultTimeoutS = (hasUI: boolean): number | undefined => {
+	if (CONFIGURED_TIMEOUT_S !== undefined) return CONFIGURED_TIMEOUT_S > 0 ? CONFIGURED_TIMEOUT_S : undefined;
+	return hasUI ? undefined : HEADLESS_DEFAULT_TIMEOUT_S;
+};
+const timeoutDefaultLabel =
+	CONFIGURED_TIMEOUT_S === undefined
+		? `default: none in interactive runs, ${HEADLESS_DEFAULT_TIMEOUT_S}s in non-interactive runs`
+		: CONFIGURED_TIMEOUT_S === 0
+			? "default: none"
+			: `default: ${CONFIGURED_TIMEOUT_S}s`;
+const timeoutPolicy =
+	CONFIGURED_TIMEOUT_S === undefined
+		? `A command is stopped after ${HEADLESS_DEFAULT_TIMEOUT_S}s in non-interactive runs and has no default timeout in interactive runs unless timeout is set.`
+		: CONFIGURED_TIMEOUT_S === 0
+			? "There is no default timeout unless timeout is set."
+			: `A command is stopped after ${CONFIGURED_TIMEOUT_S}s unless timeout is set.`;
 const MAX_TIMEOUT_S = 24 * 3600;
 const MAX_OUTPUT_CHARS = num("OPPI_MAX_OUTPUT_CHARS", 12_000);
 const OUTPUT_DIR = process.env.OPPI_OUTPUT_DIR || "/tmp/oppi-output";
@@ -51,8 +80,6 @@ export function systemGuidance(hasUI: boolean): string {
 		hasUI
 			? "Work until the task is fully done, verify the result, then reply with a short summary. If a blocking ambiguity remains, ask the user instead of guessing."
 			: "No one will answer questions: work until the task is fully done, verify the result, then reply with a short summary.",
-		`bash: each call runs in a fresh shell in the working directory (cd does not carry over). A command is stopped after ${DEFAULT_TIMEOUT_S}s unless you pass a larger timeout (seconds). Output over ${MAX_OUTPUT_CHARS} chars keeps its start and end; the full output is saved to a file.`,
-		"Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.",
 		"Use the facts the task and its files give you (dates, versions, paths, data) over your own assumptions.",
 	].join("\n");
 }
@@ -117,6 +144,35 @@ const countLines = (text: string) => (text === "" ? 0 : text.split("\n").length 
  * Cut `text` to about `limit` chars, keeping 1/3 head and 2/3 tail on line boundaries, with a marker
  * in the middle. `fullPath` is where the complete output is saved.
  */
+const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
+
+/** Mirror Pi's built-in bash structured output so codemode scripts get the same shape. */
+const bashOutputSchema = Type.Object({
+	output: Type.String({ description: "Combined stdout and stderr, possibly truncated" }),
+	truncated: Type.Boolean(),
+	full_output_path: Type.Optional(Type.String({ description: "Full output, when truncated" })),
+	full_output_error: Type.Optional(Type.String({ description: "Why the full output could not be saved, when truncated and saving failed" })),
+	exit_code: Type.Number(),
+	wall_time_seconds: Type.Number(),
+});
+
+function structuredOutput(text: string, maxBytes: number): { content: string; truncated: boolean } {
+	const bytes = Buffer.from(text, "utf8");
+	if (bytes.length <= maxBytes) return { content: text, truncated: false };
+	const headBytes = Math.floor(maxBytes / 2);
+	const tailBytes = maxBytes - headBytes;
+	const head = bytes.subarray(0, headBytes);
+	const tail = bytes.subarray(bytes.length - tailBytes);
+	const headText = new TextDecoder().decode(head, { stream: true });
+	let tailStart = 0;
+	while (tailStart < tail.length && (tail[tailStart] & 0xc0) === 0x80) tailStart++;
+	const tailText = new TextDecoder().decode(tail.subarray(tailStart));
+	return {
+		content: `${headText}\n\n[... ${bytes.length - headBytes - tailBytes} bytes omitted ...]\n\n${tailText}`,
+		truncated: true,
+	};
+}
+
 export function truncateMiddle(text: string, limit: number, fullPath?: string): { text: string; truncated: boolean } {
 	if (text.length <= limit) return { text, truncated: false };
 	const headBudget = Math.floor(limit / 3);
@@ -209,7 +265,7 @@ interface ShellRun {
 	outputFile: string;
 }
 
-async function runShell(command: string, cwd: string, timeoutS: number, abort?: AbortSignal): Promise<ShellRun> {
+async function runShell(command: string, cwd: string, timeoutS: number | undefined, abort?: AbortSignal): Promise<ShellRun> {
 	mkdirSync(OUTPUT_DIR, { recursive: true });
 	const outputFile = join(OUTPUT_DIR, `run-${process.pid}-${++runCounter}.log`);
 	const fd = openSync(outputFile, "w");
@@ -229,10 +285,13 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 		});
 	});
 	const pgid = child.pid as number;
-	const timer = setTimeout(() => {
-		timedOut = true;
-		void stopForeground(pgid, () => exited);
-	}, timeoutS * 1000);
+	const timer =
+		timeoutS === undefined
+			? undefined
+			: setTimeout(() => {
+					timedOut = true;
+					void stopForeground(pgid, () => exited);
+				}, timeoutS * 1000);
 	const onAbort = () => {
 		aborted = true;
 		signal(-pgid, "SIGKILL");
@@ -264,7 +323,7 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 			outputFile,
 		};
 	} finally {
-		clearTimeout(timer);
+		if (timer) clearTimeout(timer);
 		abort?.removeEventListener("abort", onAbort);
 	}
 }
@@ -279,35 +338,44 @@ function formatSeconds(s: number): string {
 
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Bash command to run" }),
-	timeout: Type.Optional(Type.Number({ description: `Seconds before the command is stopped (default ${DEFAULT_TIMEOUT_S})` })),
+	timeout: Type.Optional(Type.Number({ description: `Seconds before the command is stopped (${timeoutDefaultLabel})` })),
 });
 
 function bashTool() {
 	return {
 		name: "bash",
 		label: "bash",
-		description: `Run a bash command in a fresh shell in the working directory and return its combined stdout and stderr. Stopped after ${DEFAULT_TIMEOUT_S}s unless timeout is set; background jobs (cmd > log 2>&1 &) keep running. Output over ${MAX_OUTPUT_CHARS} chars keeps the start and end, and the full output is saved to a file.`,
+		description: `Run a bash command in a fresh shell in the working directory and return its combined stdout and stderr. ${timeoutPolicy} Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 &; they keep running after the call returns and after you finish. Output over ${MAX_OUTPUT_CHARS} chars keeps the start and end, and the full output is saved to a file.`,
 		promptSnippet: "Run bash commands",
 		parameters: bashSchema,
+		outputSchema: bashOutputSchema,
 		prepareArguments: (args: unknown) => {
 			const out = alias(args, { cmd: "command", script: "command", timeout_seconds: "timeout", timeoutSeconds: "timeout", timeout_sec: "timeout" }) as Record<string, unknown>;
 			if (out && typeof out.timeout === "string" && /^\d+(\.\d+)?$/.test(out.timeout)) out.timeout = Number(out.timeout);
 			return requireArgs("bash", out, { command: "string", timeout: "seconds" }, ["command"]);
 		},
-		async execute(_id: string, params: { command: string; timeout?: number }, abort: AbortSignal | undefined, _onUpdate: unknown, ctx: { cwd?: string } | undefined) {
+		async execute(_id: string, params: { command: string; timeout?: number }, abort: AbortSignal | undefined, _onUpdate: unknown, ctx: { cwd?: string; hasUI?: boolean } | undefined) {
 			const requested = params.timeout;
 			if (requested !== undefined && (!Number.isFinite(requested) || requested <= 0)) {
-				throw new Error(`Invalid timeout ${requested}: give a positive number of seconds (default ${DEFAULT_TIMEOUT_S}, max ${MAX_TIMEOUT_S}).`);
+				throw new Error(`Invalid timeout ${requested}: give a positive number of seconds (${timeoutDefaultLabel}, max ${MAX_TIMEOUT_S}).`);
 			}
-			const timeoutS = Math.min(requested ?? DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S);
+			const hasUI = ctx?.hasUI ?? Boolean(process.stdout.isTTY);
+			const timeoutS = requested !== undefined ? Math.min(requested, MAX_TIMEOUT_S) : defaultTimeoutS(hasUI);
 			const cwd = ctx?.cwd || process.cwd();
 			if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
 			const run = await runShell(params.command, cwd, timeoutS, abort);
+			const structured = structuredOutput(run.output, STRUCTURED_OUTPUT_MAX_BYTES);
 			let fullPath: string | undefined;
+			let fullOutputError: string | undefined;
 			let output = collapseCarriageReturns(run.output);
-			if (output.length > MAX_OUTPUT_CHARS) {
+			if (output.length > MAX_OUTPUT_CHARS || structured.truncated) {
 				fullPath = run.outputFile.replace(/\.log$/, ".full.log");
-				copyFileSync(run.outputFile, fullPath); // a snapshot: background jobs may still append to the original
+				try {
+					copyFileSync(run.outputFile, fullPath); // a snapshot: background jobs may still append to the original
+				} catch (err) {
+					fullPath = undefined;
+					fullOutputError = err instanceof Error ? err.message : String(err);
+				}
 			}
 			try {
 				unlinkSync(run.outputFile);
@@ -317,16 +385,32 @@ function bashTool() {
 			if (run.aborted) notes.push("[command aborted]");
 			else if (run.timedOut)
 				notes.push(
-					`[timed out after ${formatSeconds(timeoutS)}: the command was stopped; background jobs it started are still running. If it needs longer, run it again with a larger timeout (seconds), or in the background (nohup CMD > /tmp/NAME.log 2>&1 &) and check the log.]`,
+					`[timed out after ${formatSeconds(timeoutS ?? 0)}: the command was stopped; background jobs it started are still running. If it needs longer, run it again with a larger timeout (seconds), or in the background (nohup CMD > /tmp/NAME.log 2>&1 &) and check the log.]`,
 				);
 			else if (run.exitCode !== 0) notes.push(run.exitCode === null ? `[killed by ${run.signal}]` : `[exit code ${run.exitCode}]`);
 			if (!run.timedOut && run.seconds >= 30) notes.push(`[took ${formatSeconds(run.seconds)}]`);
 			const body = output.trim() === "" ? "(no output)" : output.replace(/\n+$/, "");
 			const text = notes.length ? `${body}\n${notes.join(" ")}` : body;
+			const exitCode = run.exitCode ?? (run.signal ? 128 + ((osConstants.signals as Record<string, number>)[run.signal] ?? 0) : 1);
+			const structuredContent = {
+				output: structured.content,
+				truncated: structured.truncated,
+				...(structured.truncated && fullPath ? { full_output_path: fullPath } : {}),
+				...(structured.truncated && fullOutputError ? { full_output_error: fullOutputError } : {}),
+				exit_code: exitCode,
+				wall_time_seconds: Math.round(run.seconds * 10) / 10,
+			};
 			return {
 				content: [{ type: "text" as const, text }],
-				details: { exitCode: run.exitCode, timedOut: run.timedOut, seconds: run.seconds, fullOutputPath: fullPath },
-				isError: run.aborted || run.timedOut || run.exitCode !== 0,
+				details: {
+					exitCode: run.exitCode,
+					timedOut: run.timedOut,
+					seconds: run.seconds,
+					fullOutputPath: fullPath,
+					...(fullOutputError ? { fullOutputError } : {}),
+				},
+				structuredContent,
+				isError: run.aborted || run.timedOut || exitCode !== 0,
 			};
 		},
 	};
