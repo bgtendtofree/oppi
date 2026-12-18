@@ -1,8 +1,8 @@
 {
-  "name": "@huggingface/oppi",
+  "name": "@bgtendtofree/oppi",
   "version": "0.1.0",
-  "description": "Pi with tools and a system prompt reworked from Harness Leaderboard trajectory findings",
-  "repository": { "type": "git", "url": "git+https://github.com/huggingface/oppy.git" },
+  "description": "Pi with tool improvements from Harness Leaderboard trajectories, preserving Pi's native system prompt",
+  "repository": { "type": "git", "url": "git+https://github.com/bgtendtofree/oppi.git" },
   "keywords": ["pi-package", "pi-extension", "coding-agent"],
   "type": "module",
   "files": ["extension/oppi.ts", "README.md"],

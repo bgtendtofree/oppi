@@ -3,12 +3,21 @@
 # oppi
 
 oppi is [Pi](https://github.com/earendil-works/pi) 1.2.0 plus one Pi extension (`extension/oppi.ts`). The extension
-replaces Pi's four tools and its system prompt. Each change comes from a finding in the Harness Leaderboard
-trajectories. Pi is installed exactly as the leaderboard installs it, from the same lockfile (`lock/`).
+overrides Pi's four tools and appends a short guidance section to Pi's native system prompt. Each change comes
+from a finding in the Harness Leaderboard trajectories. Pi is installed exactly as the leaderboard installs it,
+from the same lockfile (`lock/`).
 
 The model, compaction, reasoning replay, sessions and JSON output all stay Pi's. On the leaderboard, Pi is
 already among the cheapest harnesses and replays reasoning, so oppi starts from it and changes only the tools
 and the prompt.
+
+## Fork changes
+
+This fork keeps Pi's native system prompt instead of replacing it, so skills, `AGENTS.md` context files,
+`SYSTEM.md` / `--system-prompt` / `--append-system-prompt`, Pi documentation, and other active tools
+(`codemode`, web/MCP extensions) keep working. The oppi guidance is appended as an addendum. In interactive
+sessions it allows asking the user when a blocking ambiguity remains; in non-interactive runs it keeps the
+unattended wording. The four tool overrides and all output/argument improvements are unchanged.
 
 ## What changes, and why
 
@@ -43,13 +52,14 @@ bin/oppi --print "fix the failing test"         # any pi flag works; it is pi --
 oppi is also a Pi package (`package.json`, `pi.extensions`), so an existing Pi install can load it:
 
 ```bash
-pi -e git:github.com/huggingface/oppy           # one run, nothing saved
-pi install --local git:github.com/huggingface/oppy@v0.1.0   # this project only (.pi/settings.json)
-pi install npm:@huggingface/oppi@0.1.0          # once published: npm publish --access public
+pi -e git:github.com/bgtendtofree/oppi          # one run, nothing saved
+pi install --local git:github.com/bgtendtofree/oppi   # this project only (.pi/settings.json)
+pi install git:github.com/bgtendtofree/oppi      # personal/global install
 ```
 
-oppi replaces Pi's tools and system prompt, so a personal (global) `pi install` changes every Pi session;
-prefer `-e` or `--local`. Pi's own packages are `peerDependencies` (`"*"`): Pi provides them to extensions.
+This fork no longer replaces Pi's system prompt, but it still overrides the four default tools globally once
+installed. Use `-e` or `--local` to try it first; a global install affects every Pi session. Pi's own packages
+are `peerDependencies` (`"*"`): Pi provides them to extensions.
 
 Settings (environment): `OPPI_BASH_TIMEOUT` (seconds, default 300), `OPPI_MAX_OUTPUT_CHARS` (default 12000),
 `OPPI_OUTPUT_DIR` (default `/tmp/oppi-output`).
